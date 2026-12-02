@@ -19,7 +19,7 @@ Anyone who keeps customer, student, staff or member lists in more than one sheet
 | candidate | similar but not identical name | suggestion, check by hand |
 | ambiguous_* | the name matches several rows on the other side | check by hand |
 
-It also writes the rows of each file that matched nothing. Phone numbers are compared in a normalised form (Arabic digits, `+20`, `0020`, leading zero ignored). Candidates are never treated as matches: two different people can have similar names or share a phone.
+It also writes the rows of each file that matched nothing. Suggestions (phone_only and candidate) are not matches: those rows still appear in the unmatched files so they are reviewed, and each right-side row is suggested at most once. Phone numbers are compared in a normalised form (Arabic digits, `+20`, `0020`, leading zero ignored). Candidates are never treated as matches: two different people can have similar names or share a phone.
 
 `dupes` finds groups of rows in one file that are the same person (same name ignoring spelling, or the same words in another order), lists similar-name pairs to confirm, and lists phone numbers shared by different names (often a family or office number, so they are not grouped).
 
@@ -57,6 +57,7 @@ Public guides and forum threads: toolsahla.com/ar/blog/diacritics-names-column-e
 - Built and tested on invented names only. Check the first real result by hand.
 - Different people with similar names are possible, which is why only exact, spelling and word_order are called strong, and even those are for you to confirm.
 - It does not transliterate between Arabic and Latin spelling (`Mohamed` vs `محمد`).
-- Large files: names are compared through a trigram index, not every pair, so a very unusual typo can be missed.
+- Large files: names are compared through a trigram index, not every pair, so a very unusual typo can be missed. When nothing shares two trigrams the search retries looser so even short names sharing a single trigram are still scored.
+- Output files are never written over your input files and never through a symlink. Each row keeps only the fields the matcher needs in memory, so a wide file does not sit in memory twice.
 
 Details, limits and safety notes: `docs/REFERENCE.md`. License: MIT.
