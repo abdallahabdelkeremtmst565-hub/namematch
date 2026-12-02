@@ -1,7 +1,7 @@
 # namematch: reference
 
 ```
-python3 namematch.py match --left L --right R --left-name COL --right-name COL [--left-phone COL --right-phone COL] [--left-id COL --right-id COL] [--threshold 0.88] --out DIR [--raw]
+python3 namematch.py match --left L --right R --left-name COL --right-name COL [--left-phone COL --right-phone COL] [--threshold 0.88] --out DIR [--raw]
 python3 namematch.py dupes --file F --name COL [--phone COL] [--threshold 0.88] --out DIR [--raw]
 ```
 
@@ -26,7 +26,7 @@ When a name matches several rows on the other side, every one of those right row
 
 ## Limits and safety
 
-- Size limits: 50 MB file, 100 MB per unzipped xlsx part (counted on real bytes), 200,000 rows, 5,000,000 cells, 1,000 columns. XML with a DOCTYPE or entity declaration is refused. Files are streamed.
+- Size limits: 50 MB file, 100 MB per unzipped xlsx part (counted on real bytes), 200,000 rows, 3,000,000 cells, 200 MB of cell text, 1,000 columns. XML with a DOCTYPE or entity declaration is refused. Files are streamed.
 - Candidate search uses a trigram index: trigrams present in more than 1,000 names are ignored, and more than 20,000,000 comparisons stops with a message to split the files.
 - Output cells that start with `=`, `+`, `-` or `@` (not plain numbers) get an apostrophe. `--raw` turns this off.
 - Names, column names and paths in messages and outputs are cut to a few hundred characters.
