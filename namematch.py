@@ -8,11 +8,11 @@ Standard library only.
 It lists matches and candidates for you to confirm. It never merges or changes your files.
 Inputs: .csv or .xlsx (first sheet).
 """
-import argparse, contextlib, csv, io, json, os, re, sys, zipfile, zlib
+import argparse, contextlib, csv, io, json, os, re, sys, zipfile, posixpath, zlib
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
@@ -33,7 +33,8 @@ def clip(v, n=200):
 MAX_FILE_MB = 50        # size of the file on disk
 MAX_PART_MB = 100       # decompressed size of any one part inside an .xlsx
 MAX_ROWS = 200000       # data rows per file
-MAX_CELLS = 5000000     # rows x columns
+MAX_CELLS = 3000000     # rows x columns
+MAX_DATA_MB = 200       # total text in all cells of one file (memory budget)
 MAX_COLS = 1000
 MAX_SHARED_STRINGS = 1000000
 
@@ -109,11 +110,16 @@ def _read_meta(z, name, path):
 
 
 def _first_sheet(z, names, path):
-    """The workbook's first tab (workbook.xml order via its relationships), not the first filename.
-    Falls back to filename order only when the workbook metadata is unreadable."""
+    """The workbook's first tab, found through workbook.xml and its relationships. If that cannot be
+    resolved the file is refused: guessing by file name can read the wrong tab and give a wrong answer."""
     sheets = [n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
     if not sheets:
-        raise UserError(f"{path}: no worksheet found")
+        raise UserError(f"{clip(path)}: no worksheet found")
+    if "xl/workbook.xml" not in names:
+        if len(sheets) == 1:
+            return sheets[0]
+        raise UserError(f"{clip(path)}: the workbook has no tab list and several sheets, so the first tab cannot be told. Save it again as .xlsx or CSV")
+    why = "tab list not found"
     try:
         wb = ET.fromstring(_read_meta(z, "xl/workbook.xml", path))
         first = wb.find("m:sheets/m:sheet", NS)
@@ -122,14 +128,15 @@ def _first_sheet(z, names, path):
             rels = ET.fromstring(_read_meta(z, "xl/_rels/workbook.xml.rels", path))
             for rel in rels:
                 if rel.get("Id") == rid:
-                    t = (rel.get("Target") or "").lstrip("/")
+                    t = posixpath.normpath((rel.get("Target") or "").lstrip("/"))
                     if not t.startswith("xl/"):
-                        t = "xl/" + t
+                        t = posixpath.normpath("xl/" + t)
                     if t in names:
                         return t
-    except (ET.ParseError, OSError, KeyError, zipfile.BadZipFile, zlib.error, AttributeError):
-        pass
-    return sorted(sheets)[0]
+            why = "the first tab points to a sheet that is not in the file"
+    except (ET.ParseError, OSError, KeyError, zipfile.BadZipFile, zlib.error, AttributeError) as e:
+        why = f"workbook metadata unreadable ({type(e).__name__})"
+    raise UserError(f"{clip(path)}: cannot tell which sheet is the first tab ({why}). Save it again as .xlsx or CSV rather than risk reading the wrong sheet")
 
 
 def iter_xlsx(path):
@@ -241,9 +248,9 @@ def iter_rows(path):
     return iter_xlsx(path) if path.lower().endswith(".xlsx") else iter_csv(path)
 
 
-def read_table(path):
+def read_table(path, keep=None):
     """Return (header, list of dict rows). Row numbers count the rows that have data, header = row 1. Empty rows are skipped, so a number can be lower than the Excel row."""
-    header, out, cells, seen = None, [], 0, 0
+    header, out, cells, seen, chars = None, [], 0, 0, 0
     # A cp1256 retry restarts the generator, so collect afresh each time it is created.
     for r in iter_rows(path):
         if not any(c.strip() for c in r):
@@ -267,7 +274,11 @@ def read_table(path):
         if cells > MAX_CELLS:
             raise UserError(f"{path}: more than {MAX_CELLS} cells, split the file")
         r = list(r) + [""] * (len(header) - len(r))
-        d = dict(zip(header, (c.strip() for c in r)))
+        vals = [c.strip() for c in r]
+        chars += sum(len(v) for v in vals)
+        if chars > MAX_DATA_MB * 1024 * 1024:
+            raise UserError(f"{clip(path)}: more than {MAX_DATA_MB} MB of text in the cells, split the file")
+        d = {h: v for h, v in zip(header, vals) if keep is None or h in keep}  # keep only the columns the caller needs
         d["\x00row"] = seen
         out.append(d)
     if header is None:
@@ -440,12 +451,11 @@ class Index:
         return out
 
 
-def load(path, name_col, phone_col, id_col=None):
-    h, rows = read_table(path)
+def load(path, name_col, phone_col):
+    h, rows = read_table(path, keep={c for c in (name_col, phone_col) if c})
     need(h, name_col, "name", path)
-    for c, w in ((phone_col, "phone"), (id_col, "id")):
-        if c:
-            need(h, c, w, path)
+    if phone_col:
+        need(h, phone_col, "phone", path)
     out = []
     for r in rows:
         # keep only what the matcher needs, so a wide file does not sit in memory twice
@@ -453,15 +463,14 @@ def load(path, name_col, phone_col, id_col=None):
         out.append({"\x00row": r["\x00row"], "\x00name": r[name_col], "\x00norm": norm,
                     "\x00toks": " ".join(sorted(norm.split())),
                     "\x00phone": norm_phone(r[phone_col]) if phone_col else "",
-                    "\x00rawphone": r[phone_col] if phone_col else "",
-                    "\x00id": r[id_col] if id_col else ""})
+                    "\x00rawphone": r[phone_col] if phone_col else ""})
     return out
 
 
 # ---------- match ----------
 def do_match(a):
-    L = load(a.left, a.left_name, a.left_phone, a.left_id)
-    R = load(a.right, a.right_name, a.right_phone, a.right_id)
+    L = load(a.left, a.left_name, a.left_phone)
+    R = load(a.right, a.right_name, a.right_phone)
     by_norm, by_toks, by_phone, by_raw = {}, {}, {}, {}
     for j, r in enumerate(R):
         if r["\x00norm"]:
@@ -480,6 +489,9 @@ def do_match(a):
                      "right_row": r["\x00row"], "right_name": clip(r["\x00name"], 120),
                      "right_phone": clip(r["\x00rawphone"], 40), "note": clip(note, 200)})
 
+    # Pass 1: strong matches for every left row. Pass 2: suggestions, which never use a right row that
+    # any left row matched strongly, whatever order the files are in.
+    pending = []
     for i, l in enumerate(L):
         if not l["\x00norm"]:
             rows.append({"level": "empty_name", "score": "", "left_row": l["\x00row"], "left_name": "", "left_phone": "",
@@ -499,20 +511,24 @@ def do_match(a):
                 matched_l.add(i)
                 break
         else:
-            # same phone, different name: a suggestion, not a match. Suggested rows stay in the
-            # unmatched files for review, and a right row is suggested at most once.
-            js = [j for j in (by_phone.get(l["\x00phone"], []) if l["\x00phone"] else []) if j not in suggested_r]
-            if js:
-                for j in js:
-                    emit(i, j, "phone_only", sim(l["\x00norm"], R[j]["\x00norm"]), "same phone, names differ: confirm by hand")
-                    suggested_r.add(j)
-                continue
-            cand_js = idx.candidates(l["\x00norm"]) or idx.candidates(l["\x00norm"], min_share=1)  # retry looser so short names sharing one trigram are still scored
-            cands = sorted(((sim(l["\x00norm"], R[j]["\x00norm"]), j) for j in cand_js), reverse=True)
-            cands = [(sc, j) for sc, j in cands if sc >= a.threshold and j not in suggested_r][:3]
-            for sc, j in cands:
-                emit(i, j, "candidate", sc, "similar, not identical: confirm by hand")
+            pending.append(i)
+    # Suggestions are not matches: suggested rows stay in the unmatched files for review, and a right
+    # row is suggested at most once (the first left row, in file order, that reaches it).
+    for i in pending:
+        l = L[i]
+        taken = used_r | suggested_r
+        js = [j for j in (by_phone.get(l["\x00phone"], []) if l["\x00phone"] else []) if j not in taken]
+        if js:
+            for j in js:
+                emit(i, j, "phone_only", sim(l["\x00norm"], R[j]["\x00norm"]), "same phone, names differ: confirm by hand")
                 suggested_r.add(j)
+            continue
+        cand_js = idx.candidates(l["\x00norm"]) or idx.candidates(l["\x00norm"], min_share=1)  # retry looser so short names sharing one trigram are still scored
+        cands = sorted(((sim(l["\x00norm"], R[j]["\x00norm"]), j) for j in cand_js if j not in taken), reverse=True)
+        cands = [(sc, j) for sc, j in cands if sc >= a.threshold][:3]
+        for sc, j in cands:
+            emit(i, j, "candidate", sc, "similar, not identical: confirm by hand")
+            suggested_r.add(j)
     ul = [l for i, l in enumerate(L) if i not in matched_l]
     ur = [r for j, r in enumerate(R) if j not in used_r]
     del idx  # free the trigram index before the output phase
@@ -634,7 +650,7 @@ def main(argv=None):
     m = sp.add_parser("match")
     for x in ("left", "right", "left-name", "right-name", "out"):
         m.add_argument("--" + x, required=True)
-    for x in ("left-phone", "right-phone", "left-id", "right-id"):
+    for x in ("left-phone", "right-phone"):
         m.add_argument("--" + x)
     d = sp.add_parser("dupes")
     for x in ("file", "name", "out"):
