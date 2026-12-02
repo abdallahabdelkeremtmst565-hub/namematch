@@ -2,12 +2,9 @@ name: tests
 on:
   push:
   pull_request:
-permissions:
-  contents: read
-
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
@@ -21,5 +18,5 @@ jobs:
         run: |
           python namematch.py match --left sample/customers_a.csv --right sample/customers_b.csv --left-name customer --right-name name --left-phone mobile --right-phone phone --out /tmp/m
           python namematch.py dupes --file sample/contacts.csv --name name --phone phone --out /tmp/d
-          diff -r --strip-trailing-cr /tmp/m examples/output/match
-          diff -r --strip-trailing-cr /tmp/d examples/output/dupes
+          diff -r /tmp/m examples/output/match
+          diff -r /tmp/d examples/output/dupes

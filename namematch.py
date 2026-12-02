@@ -12,7 +12,7 @@ import argparse, contextlib, csv, io, json, os, re, sys, zipfile, posixpath, zli
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.8"
+__version__ = "0.1.10"
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
       "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
@@ -34,6 +34,7 @@ MAX_FILE_MB = 50        # size of the file on disk
 MAX_PART_MB = 100       # decompressed size of any one part inside an .xlsx
 MAX_ROWS = 200000       # data rows per file
 MAX_CELLS = 3000000     # rows x columns
+WARNINGS = []           # notes about the files just read (shown on screen and in summary.md)
 MAX_DATA_MB = 200       # total text in all cells of one file (memory budget)
 MAX_COLS = 1000
 MAX_SHARED_STRINGS = 1000000
@@ -141,6 +142,7 @@ def _first_sheet(z, names, path):
 
 def iter_xlsx(path):
     """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
+    nof = 0
     try:
         z = zipfile.ZipFile(path)
     except (zipfile.BadZipFile, OSError):
@@ -178,6 +180,8 @@ def iter_xlsx(path):
                             val = "".join(x.text or "" for x in c.iter("{%s}t" % NS["m"]))
                         elif v is None:
                             val = ""
+                            if c.find("m:f", NS) is not None:
+                                nof += 1   # a formula the file never calculated: its value is unknown, not empty
                         elif t == "s":
                             idx = int(v.text)
                             if idx < 0 or idx >= len(ss):
@@ -192,6 +196,8 @@ def iter_xlsx(path):
                         pos = i + 1
                     r.clear()
                     yield row
+            if nof and (msg := f"{clip(path, 80)}: {nof} formula cell(s) have no saved result (the file was never calculated in Excel), so they are blank here and their value is unknown. Open the file in Excel, save it, and run again.") not in WARNINGS:
+                WARNINGS.append(msg)
     except UserError:
         raise
     except (ET.ParseError, ValueError, KeyError, IndexError, TypeError, AttributeError,
@@ -469,6 +475,7 @@ def load(path, name_col, phone_col):
 
 # ---------- match ----------
 def do_match(a):
+    del WARNINGS[:]
     L = load(a.left, a.left_name, a.left_phone)
     R = load(a.right, a.right_name, a.right_phone)
     by_norm, by_toks, by_phone, by_raw = {}, {}, {}, {}
@@ -551,6 +558,9 @@ def do_match(a):
               "ambiguous_word_order", "empty_name"]:
         if k in counts:
             lines.append(f"| {k} | {counts[k]} | {meaning.get(k.replace('ambiguous_', ''), '')}{' (several right rows)' if k.startswith('ambiguous') else ''} |")
+    for w in WARNINGS:
+        lines += ["", "Warning: " + w]
+        print("warning:", w, file=sys.stderr)
     lines += ["", "Only exact, spelling and word_order are strong matches. phone_only and candidate rows are suggestions:",
               "two different people can share a phone or have similar names. Suggested rows still appear in the unmatched files",
               "so they are reviewed, and each right row is suggested at most once. Nothing was merged or changed.",
@@ -564,6 +574,7 @@ def do_match(a):
 
 # ---------- dupes ----------
 def do_dupes(a):
+    del WARNINGS[:]
     R = load(a.file, a.name, a.phone)
     parent = list(range(len(R)))
 
@@ -636,6 +647,9 @@ def do_dupes(a):
              "Groups join rows with the same name (ignoring spelling differences) or the same words in another order.",
              "Possible pairs are similar names that are not in a group. shared_phones.csv lists different names on one phone",
              "(often one family or office number, so they are not grouped). Nothing was merged or deleted.", ""]
+    for w in WARNINGS:
+        lines += ["Warning: " + w, ""]
+        print("warning:", w, file=sys.stderr)
     sm = os.path.join(a.out, "summary.md")
     refuse_overwrite(sm, [a.file])
     with _open_out(sm, encoding="utf-8") as f:

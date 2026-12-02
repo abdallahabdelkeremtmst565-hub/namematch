@@ -388,7 +388,7 @@ class WorkedExample(unittest.TestCase):
         nm.main(["dupes", "--file", S("sample/contacts.csv"), "--name", "name", "--phone", "phone", "--out", d + "/d"])
         for sub, name in (("m", "match"), ("d", "dupes")):
             for f in os.listdir(d + "/" + sub):
-                self.assertEqual(Path(d, sub, f).read_bytes().replace(b"\r\n", b"\n"), Path(S("examples/output"), name, f).read_bytes().replace(b"\r\n", b"\n"), f)  # CRLF-normalized: the GitHub web editor stores LF
+                self.assertEqual(Path(d, sub, f).read_bytes(), Path(S("examples/output"), name, f).read_bytes(), f)
 
     def test_readme_numbers(self):
         txt = Path(S("README.md")).read_text(encoding="utf-8")
@@ -431,6 +431,47 @@ class Round4(unittest.TestCase):
     def test_id_options_are_gone(self):
         with self.assertRaises(SystemExit):
             nm.main(["match", "--left", "a", "--right", "b", "--left-name", "x", "--right-name", "y", "--out", "o", "--left-id", "id"])
+
+
+class Round4b(unittest.TestCase):
+    def test_uncached_formula_warns_in_summary(self):
+        d = tempfile.mkdtemp(); p = d + "/l.xlsx"
+        ns = "xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'"
+        sheet = (f"<worksheet {ns}><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>customer</t></is></c></row>"
+                 "<row r='2'><c r='A2'><f>CONCAT(\"a\",\"b\")</f></c></row></sheetData></worksheet>")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/worksheets/sheet1.xml", sheet)
+        r = d + "/r.csv"; Path(r).write_text("name\nabc\n", encoding="utf-8")
+        out = d + "/o"
+        self.assertEqual(nm.main(["match", "--left", p, "--right", r, "--left-name", "customer", "--right-name", "name", "--out", out]), 0)
+        self.assertIn("no saved result", Path(out, "summary.md").read_text(encoding="utf-8"))
+
+    def test_exact_and_candidate_never_share_a_right_row(self):
+        d = tempfile.mkdtemp()
+        l, r = d + "/l.csv", d + "/r.csv"
+        Path(l).write_text("customer\nxbc defg\nabc defg\n", encoding="utf-8")
+        Path(r).write_text("name\nabc defg\n", encoding="utf-8")
+        out = d + "/o"
+        nm.main(["match", "--left", l, "--right", r, "--left-name", "customer", "--right-name", "name", "--out", out, "--threshold", "0.5"])
+        rows = list(csv.DictReader(open(out + "/matches.csv", encoding="utf-8-sig")))
+        by = {}
+        for x in rows:
+            by.setdefault(x["right_row"], set()).add(x["level"])
+        for lv in by.values():
+            self.assertFalse(lv & {"exact", "spelling", "word_order"} and lv & {"candidate", "phone_only"}, rows)
+
+
+class WarnOnce(unittest.TestCase):
+    def test_same_file_both_sides_warns_once(self):
+        d = tempfile.mkdtemp(); p = d + "/l.xlsx"
+        ns = "xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'"
+        sheet = (f"<worksheet {ns}><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>customer</t></is></c></row>"
+                 "<row r='2'><c r='A2'><f>1+1</f></c></row></sheetData></worksheet>")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/worksheets/sheet1.xml", sheet)
+        out = d + "/o"
+        nm.main(["match", "--left", p, "--right", p, "--left-name", "customer", "--right-name", "customer", "--out", out])
+        self.assertEqual(Path(out, "summary.md").read_text(encoding="utf-8").count("no saved result"), 1)
 
 
 class CiPinned(unittest.TestCase):
