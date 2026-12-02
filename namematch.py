@@ -8,13 +8,14 @@ Standard library only.
 It lists matches and candidates for you to confirm. It never merges or changes your files.
 Inputs: .csv or .xlsx (first sheet).
 """
-import argparse, contextlib, csv, io, json, os, re, sys, zipfile
+import argparse, contextlib, csv, io, json, os, re, sys, zipfile, zlib
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.5"
+__version__ = "0.1.7"
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
-NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+      "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
 
 
 class UserError(Exception):
@@ -82,6 +83,55 @@ def _xml_stream(z, name, path):
     return _Capped(z.open(name), _limit(MAX_PART_MB), f"{path}:{name}")
 
 
+META_MAX_MB = 2  # workbook.xml and its relationships are tiny; anything bigger is refused, never read
+
+
+def _read_meta(z, name, path):
+    """Read a small workbook metadata part with the same protections as the data parts:
+    declared size and real bytes are capped, DOCTYPE/entity declarations refused."""
+    cap = _limit(META_MAX_MB)
+    if z.getinfo(name).file_size > cap:
+        raise UserError(f"{clip(path)}: part {name} is larger than {META_MAX_MB} MB after unzipping, refusing to read it")
+    buf, total = [], 0
+    with z.open(name) as f:
+        while True:
+            c = f.read(65536)
+            if not c:
+                break
+            total += len(c)
+            if total > cap:
+                raise UserError(f"{clip(path)}: part {name} is larger than {META_MAX_MB} MB after unzipping, refusing to read it")
+            buf.append(c)
+    data = b"".join(buf)
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        raise UserError(f"{clip(path)}: part {name} contains a DOCTYPE/entity declaration, refusing to read it")
+    return data
+
+
+def _first_sheet(z, names, path):
+    """The workbook's first tab (workbook.xml order via its relationships), not the first filename.
+    Falls back to filename order only when the workbook metadata is unreadable."""
+    sheets = [n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
+    if not sheets:
+        raise UserError(f"{path}: no worksheet found")
+    try:
+        wb = ET.fromstring(_read_meta(z, "xl/workbook.xml", path))
+        first = wb.find("m:sheets/m:sheet", NS)
+        rid = first.get("{%s}id" % NS["r"]) if first is not None else None
+        if rid:
+            rels = ET.fromstring(_read_meta(z, "xl/_rels/workbook.xml.rels", path))
+            for rel in rels:
+                if rel.get("Id") == rid:
+                    t = (rel.get("Target") or "").lstrip("/")
+                    if not t.startswith("xl/"):
+                        t = "xl/" + t
+                    if t in names:
+                        return t
+    except (ET.ParseError, OSError, KeyError, zipfile.BadZipFile, zlib.error, AttributeError):
+        pass
+    return sorted(sheets)[0]
+
+
 def iter_xlsx(path):
     """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
     try:
@@ -106,10 +156,7 @@ def iter_xlsx(path):
                             el.clear()
                             if len(ss) > MAX_SHARED_STRINGS:
                                 raise UserError(f"{path}: more than {MAX_SHARED_STRINGS} shared strings")
-            sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
-            if not sheets:
-                raise UserError(f"{path}: no worksheet found")
-            with contextlib.closing(_xml_stream(z, sheets[0], path)) as src:
+            with contextlib.closing(_xml_stream(z, _first_sheet(z, names, path), path)) as src:
                 for ev, r in ET.iterparse(src, events=("end",)):
                     if r.tag != "{%s}row" % NS["m"]:
                         continue
@@ -275,8 +322,31 @@ def safe_cell(v):
     return v
 
 
-def write_csv(path, header, rows):
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+def _open_out(path, encoding="utf-8-sig"):
+    """Open an output file without following a symlink swapped in after the guard (no-op where unsupported)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return os.fdopen(os.open(path, flags, 0o666), "w", newline="", encoding=encoding)
+
+
+def refuse_overwrite(out_path, input_paths):
+    """Refuse to write out_path when it is an input file, a hard link to one, or any symlink."""
+    for inp in input_paths:
+        if os.path.normcase(os.path.realpath(out_path)) == os.path.normcase(os.path.realpath(inp)):
+            raise UserError(f"the output file {clip(out_path)} is your input file {clip(inp)}; choose a different --out folder so nothing is overwritten")
+        try:
+            if os.path.samefile(out_path, inp):
+                raise UserError(f"the output file {clip(out_path)} is your input file {clip(inp)} (hard link); choose a different --out folder")
+        except OSError:
+            pass
+    if os.path.islink(out_path):
+        raise UserError(f"{clip(out_path)}: a symlink already exists there; refusing to write through it")
+
+
+def write_csv(path, header, rows, inputs=()):
+    refuse_overwrite(path, inputs)
+    with _open_out(path) as f:
         w = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
         w.writeheader()
         for r in rows:
@@ -378,12 +448,13 @@ def load(path, name_col, phone_col, id_col=None):
             need(h, c, w, path)
     out = []
     for r in rows:
-        r["\x00name"] = r[name_col]
-        r["\x00norm"] = norm_name(r[name_col])[:MAX_NORM]
-        r["\x00toks"] = " ".join(sorted(r["\x00norm"].split()))
-        r["\x00phone"] = norm_phone(r[phone_col]) if phone_col else ""
-        r["\x00id"] = r[id_col] if id_col else ""
-        out.append(r)
+        # keep only what the matcher needs, so a wide file does not sit in memory twice
+        norm = norm_name(r[name_col])[:MAX_NORM]
+        out.append({"\x00row": r["\x00row"], "\x00name": r[name_col], "\x00norm": norm,
+                    "\x00toks": " ".join(sorted(norm.split())),
+                    "\x00phone": norm_phone(r[phone_col]) if phone_col else "",
+                    "\x00rawphone": r[phone_col] if phone_col else "",
+                    "\x00id": r[id_col] if id_col else ""})
     return out
 
 
@@ -400,14 +471,14 @@ def do_match(a):
             by_phone.setdefault(r["\x00phone"], []).append(j)
         by_raw.setdefault(re.sub(r"\s+", " ", r["\x00name"]).strip(), []).append(j)
     idx = Index([r["\x00norm"] for r in R])
-    rows, used_r, matched_l = [], set(), set()
+    rows, used_r, matched_l, suggested_r = [], set(), set(), set()
 
     def emit(i, j, level, score, note=""):
         l, r = L[i], R[j]
         rows.append({"level": level, "score": f"{score:.2f}", "left_row": l["\x00row"], "left_name": clip(l["\x00name"], 120),
-                     "left_phone": clip(l[a.left_phone], 40) if a.left_phone else "",
+                     "left_phone": clip(l["\x00rawphone"], 40),
                      "right_row": r["\x00row"], "right_name": clip(r["\x00name"], 120),
-                     "right_phone": clip(r[a.right_phone], 40) if a.right_phone else "", "note": clip(note, 200)})
+                     "right_phone": clip(r["\x00rawphone"], 40), "note": clip(note, 200)})
 
     for i, l in enumerate(L):
         if not l["\x00norm"]:
@@ -428,30 +499,30 @@ def do_match(a):
                 matched_l.add(i)
                 break
         else:
-            # same phone, different name
-            js = by_phone.get(l["\x00phone"], []) if l["\x00phone"] else []
+            # same phone, different name: a suggestion, not a match. Suggested rows stay in the
+            # unmatched files for review, and a right row is suggested at most once.
+            js = [j for j in (by_phone.get(l["\x00phone"], []) if l["\x00phone"] else []) if j not in suggested_r]
             if js:
                 for j in js:
                     emit(i, j, "phone_only", sim(l["\x00norm"], R[j]["\x00norm"]), "same phone, names differ: confirm by hand")
-                    used_r.add(j)
-                matched_l.add(i)
+                    suggested_r.add(j)
                 continue
-            cands = sorted(((sim(l["\x00norm"], R[j]["\x00norm"]), j) for j in idx.candidates(l["\x00norm"])), reverse=True)
-            cands = [(sc, j) for sc, j in cands if sc >= a.threshold][:3]
+            cand_js = idx.candidates(l["\x00norm"]) or idx.candidates(l["\x00norm"], min_share=1)  # retry looser so short names sharing one trigram are still scored
+            cands = sorted(((sim(l["\x00norm"], R[j]["\x00norm"]), j) for j in cand_js), reverse=True)
+            cands = [(sc, j) for sc, j in cands if sc >= a.threshold and j not in suggested_r][:3]
             for sc, j in cands:
                 emit(i, j, "candidate", sc, "similar, not identical: confirm by hand")
-                used_r.add(j)
-            if cands:
-                matched_l.add(i)
+                suggested_r.add(j)
     ul = [l for i, l in enumerate(L) if i not in matched_l]
     ur = [r for j, r in enumerate(R) if j not in used_r]
+    del idx  # free the trigram index before the output phase
     os.makedirs(a.out, exist_ok=True)
     H = ["level", "score", "left_row", "left_name", "left_phone", "right_row", "right_name", "right_phone", "note"]
-    write_csv(os.path.join(a.out, "matches.csv"), H, rows)
+    write_csv(os.path.join(a.out, "matches.csv"), H, rows, [a.left, a.right])
     write_csv(os.path.join(a.out, "unmatched_left.csv"), ["row", "name", "phone"],
-              [{"row": l["\x00row"], "name": clip(l["\x00name"], 120), "phone": clip(l[a.left_phone], 40) if a.left_phone else ""} for l in ul])
+              [{"row": l["\x00row"], "name": clip(l["\x00name"], 120), "phone": clip(l["\x00rawphone"], 40)} for l in ul], [a.left, a.right])
     write_csv(os.path.join(a.out, "unmatched_right.csv"), ["row", "name", "phone"],
-              [{"row": r["\x00row"], "name": clip(r["\x00name"], 120), "phone": clip(r[a.right_phone], 40) if a.right_phone else ""} for r in ur])
+              [{"row": r["\x00row"], "name": clip(r["\x00name"], 120), "phone": clip(r["\x00rawphone"], 40)} for r in ur], [a.left, a.right])
     counts = {}
     for r in rows:
         counts[r["level"]] = counts.get(r["level"], 0) + 1
@@ -465,9 +536,12 @@ def do_match(a):
         if k in counts:
             lines.append(f"| {k} | {counts[k]} | {meaning.get(k.replace('ambiguous_', ''), '')}{' (several right rows)' if k.startswith('ambiguous') else ''} |")
     lines += ["", "Only exact, spelling and word_order are strong matches. phone_only and candidate rows are suggestions:",
-              "two different people can share a phone or have similar names. Nothing was merged or changed.",
+              "two different people can share a phone or have similar names. Suggested rows still appear in the unmatched files",
+              "so they are reviewed, and each right row is suggested at most once. Nothing was merged or changed.",
               f"Similarity threshold for candidates: {a.threshold}.", ""]
-    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+    sm = os.path.join(a.out, "summary.md")
+    refuse_overwrite(sm, [a.left, a.right])
+    with _open_out(sm, encoding="utf-8") as f:
         f.write("\n".join(lines))
     print("\n".join(lines))
 
@@ -518,13 +592,13 @@ def do_dupes(a):
             why = sorted(reason.get(i, []))
             if r["\x00phone"] and any(j != i and find(j) == find(i) for j in phones[r["\x00phone"]]):
                 why.append("same phone")
-            out.append({"group": gid, "row": r["\x00row"], "name": clip(r["\x00name"], 120), "phone": clip(r[a.phone], 40) if a.phone else "",
+            out.append({"group": gid, "row": r["\x00row"], "name": clip(r["\x00name"], 120), "phone": clip(r["\x00rawphone"], 40),
                         "why": "; ".join(why)})
     shared = []
     for ph, js in phones.items():
         if len(js) > 1 and len({find(j) for j in js}) > 1:
             for j in js:
-                shared.append({"phone": clip(R[j][a.phone], 40), "row": R[j]["\x00row"], "name": clip(R[j]["\x00name"], 120)})
+                shared.append({"phone": clip(R[j]["\x00rawphone"], 40), "row": R[j]["\x00row"], "name": clip(R[j]["\x00name"], 120)})
     idx = Index([r["\x00norm"] for r in R])
     pairs = []
     for i, r in enumerate(R):
@@ -537,15 +611,18 @@ def do_dupes(a):
                     pairs.append({"score": f"{sc:.2f}", "row_a": r["\x00row"], "name_a": clip(r["\x00name"], 120),
                                   "row_b": R[j]["\x00row"], "name_b": clip(R[j]["\x00name"], 120)})
     pairs.sort(key=lambda p: -float(p["score"]))
+    del idx  # free the trigram index before the output phase
     os.makedirs(a.out, exist_ok=True)
-    write_csv(os.path.join(a.out, "duplicate_groups.csv"), ["group", "row", "name", "phone", "why"], out)
-    write_csv(os.path.join(a.out, "shared_phones.csv"), ["phone", "row", "name"], shared)
-    write_csv(os.path.join(a.out, "possible_pairs.csv"), ["score", "row_a", "name_a", "row_b", "name_b"], pairs)
+    write_csv(os.path.join(a.out, "duplicate_groups.csv"), ["group", "row", "name", "phone", "why"], out, [a.file])
+    write_csv(os.path.join(a.out, "shared_phones.csv"), ["phone", "row", "name"], shared, [a.file])
+    write_csv(os.path.join(a.out, "possible_pairs.csv"), ["score", "row_a", "name_a", "row_b", "name_b"], pairs, [a.file])
     lines = ["# Duplicate check", "", f"Rows read: {len(R)}. Groups of the same person: {gid} ({len(out)} rows). Possible pairs to confirm: {len(pairs)}. Rows sharing a phone with a different name: {len(shared)}.", "",
              "Groups join rows with the same name (ignoring spelling differences) or the same words in another order.",
              "Possible pairs are similar names that are not in a group. shared_phones.csv lists different names on one phone",
              "(often one family or office number, so they are not grouped). Nothing was merged or deleted.", ""]
-    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+    sm = os.path.join(a.out, "summary.md")
+    refuse_overwrite(sm, [a.file])
+    with _open_out(sm, encoding="utf-8") as f:
         f.write("\n".join(lines))
     print("\n".join(lines))
 
