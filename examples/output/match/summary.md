@@ -1,6 +1,6 @@
 # Name match
 
-Left rows: 14. Right rows: 14. Left rows with no match: 1. Right rows not matched: 2.
+Left rows: 14. Right rows: 14. Left rows with no match: 3. Right rows not matched: 4.
 
 | level | rows | meaning |
 |---|---|---|
@@ -12,5 +12,6 @@ Left rows: 14. Right rows: 14. Left rows with no match: 1. Right rows not matche
 | empty_name | 1 | left row without a name |
 
 Only exact, spelling and word_order are strong matches. phone_only and candidate rows are suggestions:
-two different people can share a phone or have similar names. Nothing was merged or changed.
+two different people can share a phone or have similar names. Suggested rows still appear in the unmatched files
+so they are reviewed, and each right row is suggested at most once. Nothing was merged or changed.
 Similarity threshold for candidates: 0.88.
