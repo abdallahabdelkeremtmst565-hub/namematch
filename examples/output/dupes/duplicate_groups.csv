@@ -1,0 +1,7 @@
+﻿group,row,name,phone,why
+1,2,محمد إبراهيم,01011112222,"same name, spelling differs or equal; same words, different order; same phone"
+1,3,محمد ابراهيم,01011112222,"same name, spelling differs or equal; same phone"
+1,4,مُحمد إبراهيم,٠١٠١١١١٢٢٢٢,"same name, spelling differs or equal; same phone"
+1,5,ابراهيم محمد,01099998888,"same words, different order"
+2,8,خالد عبدالله,01040404040,"same name, spelling differs or equal"
+2,9,خالد عبد الله,01050505050,"same name, spelling differs or equal"
