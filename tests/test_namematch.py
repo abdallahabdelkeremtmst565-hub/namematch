@@ -37,8 +37,8 @@ class Norm(unittest.TestCase):
     def test_elsayed_not_strong_match(self):
         d = tempfile.mkdtemp()
         l, r = os.path.join(d, "l.csv"), os.path.join(d, "r.csv")
-        open(l, "w", encoding="utf-8").write("customer,mobile\nالسيد أحمد محمود,\n")
-        open(r, "w", encoding="utf-8").write("name,phone\nأحمد محمود,\n")
+        Path(l).write_text("customer,mobile\nالسيد أحمد محمود,\n", encoding="utf-8")
+        Path(r).write_text("name,phone\nأحمد محمود,\n", encoding="utf-8")
         self.assertEqual(match(os.path.join(d, "o"), l, r), 0)
         levels = {x["level"] for x in rd(os.path.join(d, "o", "matches.csv"))}
         self.assertFalse(levels & {"exact", "spelling", "word_order"})
@@ -95,9 +95,67 @@ class Match(unittest.TestCase):
 
     def test_unmatched(self):
         _, d = self.levels()
-        self.assertEqual([r["name"] for r in rd(d + "/unmatched_left.csv")], ["يوسف نبيل"])
-        self.assertEqual([r["name"] for r in rd(d + "/unmatched_right.csv")], ["ياسر فهمي", "ياسر فهمى"])
-        self.assertEqual(rd(d + "/unmatched_left.csv")[0]["phone"], "01011110000")  # original text, not normalised
+        # suggestions are not matches: the phone_only and candidate rows stay in the unmatched files for review
+        self.assertEqual([r["name"] for r in rd(d + "/unmatched_left.csv")], ["منى عادل", "سارة هاني", "يوسف نبيل"])
+        self.assertEqual([r["name"] for r in rd(d + "/unmatched_right.csv")], ["منال عادل", "ساره هانيء", "ياسر فهمي", "ياسر فهمى"])
+        self.assertEqual(rd(d + "/unmatched_left.csv")[2]["phone"], "01011110000")  # original text, not normalised
+
+    def test_right_row_suggested_at_most_once(self):
+        d = tempfile.mkdtemp()
+        l, r = os.path.join(d, "l.csv"), os.path.join(d, "r.csv")
+        Path(l).write_text("customer,mobile\nعلي حسن محمد,\nعلي حسن محمود,\nعلي حسن محمود س,\n", encoding="utf-8")
+        Path(r).write_text("name,phone\nعلي حسن محمد ابراهيم,\n", encoding="utf-8")
+        self.assertEqual(match(os.path.join(d, "o"), l, r, "--threshold", "0.5"), 0)
+        rows = [x for x in rd(os.path.join(d, "o", "matches.csv")) if x["level"] == "candidate"]
+        self.assertEqual(len({x["right_row"] for x in rows}), len(rows))
+
+    def test_fuzzy_fallback_scores_single_shared_trigram(self):
+        # candidates sharing fewer than two trigrams used to be invisible
+        d = tempfile.mkdtemp()
+        l, r = os.path.join(d, "l.csv"), os.path.join(d, "r.csv")
+        Path(l).write_text("customer,mobile\nabc,\n", encoding="utf-8")
+        Path(r).write_text("name,phone\nxbc,\n", encoding="utf-8")
+        self.assertEqual(match(os.path.join(d, "o"), l, r, "--threshold", "0.5"), 0)
+        levels = {x["level"] for x in rd(os.path.join(d, "o", "matches.csv"))}
+        self.assertIn("candidate", levels)
+
+    def test_symlink_output_refused(self):
+        d = tempfile.mkdtemp()
+        l, r = os.path.join(d, "l.csv"), os.path.join(d, "r.csv")
+        Path(l).write_text("customer,mobile\nاحمد محمود,\n", encoding="utf-8")
+        Path(r).write_text("name,phone\nاحمد محمود,\n", encoding="utf-8")
+        out = os.path.join(d, "o")
+        os.makedirs(out)
+        os.symlink(l, os.path.join(out, "matches.csv"))
+        self.assertEqual(match(out, l, r), 2)
+        self.assertEqual(Path(l).read_text(encoding="utf-8"), "customer,mobile\nاحمد محمود,\n")
+
+    def test_first_sheet_is_tab_order_not_filename_order(self):
+        d = tempfile.mkdtemp()
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        rel = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+        rid = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        p = d + "/c.xlsx"
+        hdr = "".join(f'<c r="{c}1" t="inlineStr"><is><t>{v}</t></is></c>' for c, v in zip("AB", ["customer", "mobile"]))
+        row = "".join(f'<c r="{c}2" t="inlineStr"><is><t>{v}</t></is></c>' for c, v in zip("AB", ["احمد محمود", ""]))
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/workbook.xml", f'<workbook {ns} {rid}><sheets>'
+                       '<sheet name="First" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", f'<Relationships {rel}>'
+                       '<Relationship Id="rId1" Target="worksheets/sheet2.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", f"<worksheet {ns}><sheetData></sheetData></worksheet>")
+            z.writestr("xl/worksheets/sheet2.xml",
+                       f"<worksheet {ns}><sheetData><row r='1'>{hdr}</row><row r='2'>{row}</row></sheetData></worksheet>")
+        h, rows = nm.read_table(p)
+        self.assertEqual(h, ["customer", "mobile"])
+        self.assertEqual(rows[0]["customer"], "احمد محمود")
+
+    def test_loaded_rows_keep_only_needed_fields(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "w.csv")
+        Path(p).write_text("customer,mobile,address,notes,extra1,extra2\nاحمد,010,x,y,z,w\n", encoding="utf-8")
+        rows = nm.load(p, "customer", "mobile")
+        self.assertEqual(set(rows[0]), {"\x00row", "\x00name", "\x00norm", "\x00toks", "\x00phone", "\x00rawphone", "\x00id"})
 
     def test_empty_name_row_reported_not_matched(self):
         lv, _ = self.levels()
@@ -370,6 +428,35 @@ class ReaderEdges(unittest.TestCase):
         h, rows = nm.read_table(self.read("_row,_name,_norm,_id\nx,y,z,w\n"))
         self.assertEqual([rows[0][k] for k in h], ["x", "y", "z", "w"])
         self.assertEqual(rows[0]["\x00row"], 2)
+
+
+class MetaBomb(unittest.TestCase):
+    def _xlsx(self, workbook_xml):
+        d = tempfile.mkdtemp()
+        p = d + "/b.xlsx"
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", workbook_xml)
+            z.writestr("xl/worksheets/sheet1.xml", f"<worksheet {ns}><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>a</t></is></c></row></sheetData></worksheet>")
+        return p
+
+    def test_workbook_xml_bomb_refused_not_read(self):
+        # cyber: a tiny xlsx whose workbook.xml inflates to hundreds of MB used to be read whole
+        p = self._xlsx("<workbook>" + "<!-- -->" * 700000 + "</workbook>")
+        self.assertLess(os.path.getsize(p), 100000)
+        with self.assertRaises(nm.UserError) as cm:
+            nm.read_table(p)
+        self.assertIn("larger than", str(cm.exception))
+
+    def test_workbook_xml_doctype_refused(self):
+        p = self._xlsx('<!DOCTYPE x [<!ENTITY a "b">]><workbook/>')
+        with self.assertRaises(nm.UserError):
+            nm.read_table(p)
+
+    def test_normal_workbook_still_reads(self):
+        p = self._xlsx("<workbook/>")
+        h, rows = nm.read_table(p)
+        self.assertEqual(h, ["a"])
 
 
 if __name__ == "__main__":
