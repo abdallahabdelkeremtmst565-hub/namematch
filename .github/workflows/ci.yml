@@ -1,0 +1,22 @@
+name: tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -W error -m unittest discover -s tests
+      - name: worked example still matches
+        run: |
+          python namematch.py match --left sample/customers_a.csv --right sample/customers_b.csv --left-name customer --right-name name --left-phone mobile --right-phone phone --out /tmp/m
+          python namematch.py dupes --file sample/contacts.csv --name name --phone phone --out /tmp/d
+          diff -r --strip-trailing-cr /tmp/m examples/output/match
+          diff -r --strip-trailing-cr /tmp/d examples/output/dupes
