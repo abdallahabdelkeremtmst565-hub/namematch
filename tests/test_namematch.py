@@ -155,7 +155,7 @@ class Match(unittest.TestCase):
         p = os.path.join(d, "w.csv")
         Path(p).write_text("customer,mobile,address,notes,extra1,extra2\nاحمد,010,x,y,z,w\n", encoding="utf-8")
         rows = nm.load(p, "customer", "mobile")
-        self.assertEqual(set(rows[0]), {"\x00row", "\x00name", "\x00norm", "\x00toks", "\x00phone", "\x00rawphone", "\x00id"})
+        self.assertEqual(set(rows[0]), {"\x00row", "\x00name", "\x00norm", "\x00toks", "\x00phone", "\x00rawphone"})
 
     def test_empty_name_row_reported_not_matched(self):
         lv, _ = self.levels()
@@ -396,6 +396,43 @@ class WorkedExample(unittest.TestCase):
             self.assertIn(needle, txt)
 
 
+class Round4(unittest.TestCase):
+    def _run(self, left_rows, right_rows):
+        d = tempfile.mkdtemp()
+        l = os.path.join(d, "l.csv"); r = os.path.join(d, "r.csv")
+        Path(l).write_text("customer,mobile\n" + "".join(f"{n},{m}\n" for n, m in left_rows), encoding="utf-8")
+        Path(r).write_text("name,phone\n" + "".join(f"{n},{m}\n" for n, m in right_rows), encoding="utf-8")
+        out = os.path.join(d, "o")
+        self.assertEqual(match(out, l, r), 0)
+        with open(os.path.join(out, "matches.csv"), encoding="utf-8-sig") as f:
+            return list(csv.DictReader(f))
+
+    def test_strongly_matched_right_row_is_never_also_a_suggestion_in_any_order(self):
+        left = [("منى عادل", "01011112222"), ("احمد علي", "01033334444")]
+        right = [("منال عادل", "01011112222"), ("منى عادل", "01055556666")]  # right row 2 matches left row 1 strongly
+        for order in (left, list(reversed(left))):
+            rows = self._run(order, right)
+            strong = {r["right_row"] for r in rows if r["level"] in ("exact", "spelling", "word_order")}
+            sugg = {r["right_row"] for r in rows if r["level"] in ("phone_only", "candidate")}
+            self.assertFalse(strong & sugg, (order, rows))
+
+    def test_text_budget_refuses_huge_file(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "w.csv")
+        Path(p).write_text("name\n" + "ابجد هوز\n" * 1000, encoding="utf-8")
+        keep = nm.MAX_DATA_MB
+        nm.MAX_DATA_MB = 0.001
+        try:
+            with self.assertRaises(nm.UserError):
+                nm.read_table(p)
+        finally:
+            nm.MAX_DATA_MB = keep
+
+    def test_id_options_are_gone(self):
+        with self.assertRaises(SystemExit):
+            nm.main(["match", "--left", "a", "--right", "b", "--left-name", "x", "--right-name", "y", "--out", "o", "--left-id", "id"])
+
+
 class CiPinned(unittest.TestCase):
     def test_workflow_actions_pinned_to_sha(self):
         with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
@@ -453,10 +490,38 @@ class MetaBomb(unittest.TestCase):
         with self.assertRaises(nm.UserError):
             nm.read_table(p)
 
-    def test_normal_workbook_still_reads(self):
-        p = self._xlsx("<workbook/>")
-        h, rows = nm.read_table(p)
-        self.assertEqual(h, ["a"])
+    def test_unresolved_first_tab_is_an_error_not_a_guess(self):
+        p = self._xlsx("<workbook/>")  # a workbook.xml with no tab list: refuse, do not guess
+        with self.assertRaises(nm.UserError):
+            nm.read_table(p)
+        # several sheets and no usable tab list: refuse
+        d = tempfile.mkdtemp()
+        q = d + "/two.xlsx"
+        sh = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>%s</t></is></c></row></sheetData></worksheet>"
+        with zipfile.ZipFile(q, "w") as z:
+            z.writestr("xl/workbook.xml", "<workbook/>")
+            z.writestr("xl/worksheets/sheet1.xml", sh % "one")
+            z.writestr("xl/worksheets/sheet2.xml", sh % "two")
+        with self.assertRaises(nm.UserError) as cm:
+            nm.read_table(q)
+        self.assertIn("first tab", str(cm.exception))
+
+    def test_first_tab_follows_workbook_order_and_dangling_rel_errors(self):
+        d = tempfile.mkdtemp()
+        ns = "xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'"
+        sh = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>%s</t></is></c></row></sheetData></worksheet>"
+        def build(path, target):
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("xl/workbook.xml", f"<workbook {ns}><sheets><sheet name='First' sheetId='1' r:id='rId9'/></sheets></workbook>")
+                z.writestr("xl/_rels/workbook.xml.rels", "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId9' Target='%s'/></Relationships>" % target)
+                z.writestr("xl/worksheets/sheet1.xml", sh % "wrong")
+                z.writestr("xl/worksheets/sheet2.xml", sh % "right")
+        ok = d + "/ok.xlsx"; build(ok, "worksheets/sheet2.xml")
+        h, _ = nm.read_table(ok)
+        self.assertEqual(h, ["right"])
+        bad = d + "/bad.xlsx"; build(bad, "worksheets/sheet9.xml")
+        with self.assertRaises(nm.UserError):
+            nm.read_table(bad)
 
 
 if __name__ == "__main__":
