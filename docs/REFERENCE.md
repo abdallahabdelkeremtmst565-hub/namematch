@@ -5,11 +5,11 @@ python3 namematch.py match --left L --right R --left-name COL --right-name COL [
 python3 namematch.py dupes --file F --name COL [--phone COL] [--threshold 0.88] --out DIR [--raw]
 ```
 
-Standard library only (written and tested on Python 3.10; CI runs 3.9 to 3.13). Inputs: CSV (UTF-8, UTF-16 with BOM, Windows-1256; comma, semicolon or tab) and xlsx (first sheet).
+Standard library only (written and tested on Python 3.10; CI runs 3.9 to 3.13). Inputs: CSV (UTF-8, UTF-16 with BOM, Windows-1256; comma, semicolon or tab) and xlsx (the first tab, by workbook tab order).
 
 ## Output
 
-`match`: `matches.csv` (level, score, left and right row numbers, names, phones, note), `unmatched_left.csv`, `unmatched_right.csv` (original text), `summary.md`.
+`match`: `matches.csv` (level, score, left and right row numbers, names, phones, note), `unmatched_left.csv`, `unmatched_right.csv` (original text), `summary.md`. Suggestions (phone_only, candidate) never consume a record: suggested rows stay in the unmatched files for review, and a right-side row is suggested at most once.
 `dupes`: `duplicate_groups.csv`, `possible_pairs.csv`, `shared_phones.csv`, `summary.md`.
 Row numbers count rows that have data (header is row 1); empty rows are skipped, so a number can be lower than the Excel row.
 
